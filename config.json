@@ -1,0 +1,22 @@
+{
+    "dataset": "amazon_ecommerce",
+    "time_window": null,
+    "use_cache": false,
+    "initialization_months": 6,
+    "epochs": 24,
+    "recommender_model": {
+        "model_name": "NeuMF",
+        "epochs": 25,
+        "dropout_prob": 0.2,
+        "learning_rate": 0.004,
+        "mlp_hidden_size": [
+            64,
+            32,
+            16
+        ]
+    },
+    "tuning_model_parameters": true,
+    "method": "full_retraining",
+    "item_level": "item_id",
+    "recbole_folder": "recbole_tmp"
+}
