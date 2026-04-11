@@ -1,0 +1,20 @@
+{
+  "dataset": "amazon_ecommerce",
+  "time_window": null,
+  "use_cache": true,
+  "initialization_months": 6,
+  "epochs": 24,
+  "recommender_model": {
+    "model_name": "BPR-ItemKNN",
+    "epochs": 50,
+    "embedding_size": 16,
+    "norm_beta": 0.5,
+    "reg_weight": 0.0001,
+    "learning_rate": 0.005
+  },
+  "tuning_model_parameters": true,
+  "eval_protocol": "loo",
+  "item_level": "category",
+  "recbole_folder": "recbole_tmp",
+  "seed": 1200
+}

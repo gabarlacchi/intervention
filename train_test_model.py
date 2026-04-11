@@ -1,9 +1,12 @@
 import argparse
 import os
 import json
+import time
 
 from utils import DotDict, _setup_repro
 from amazonecommerce_dataset import AmazonECommerceDataset
+from custom_models import AdaptiveItemKNN_BPR
+from orchestrator import Orchestrator
 
 def main(args: argparse):
     json_config_path = args.json_config
@@ -18,7 +21,12 @@ def main(args: argparse):
     if config.dataset == "amazon_ecommerce":
         dataset = AmazonECommerceDataset(config=config)
         dataset.setup()
-        # dataset._to_recbole(df=dataset.unrolled_dataset_total)
+        dataset._to_recbole(df=dataset.unrolled_dataset_total) # Eval method set up here too
+        orch = Orchestrator(config=config, dataset=dataset)
+        orch.init_recbole_system()
+
+        orch.train_eval()
+
 
     
 if __name__ == "__main__":

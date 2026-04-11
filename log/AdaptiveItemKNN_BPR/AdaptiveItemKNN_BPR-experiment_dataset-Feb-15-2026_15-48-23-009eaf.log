@@ -1,0 +1,5 @@
+Sun 15 Feb 2026 15:48:23 INFO  [Epoch 0] Full initialization complete
+Sun 15 Feb 2026 15:48:28 INFO  [Training]: train_batch_size = [2048] train_neg_sample_args: [{'distribution': 'uniform', 'sample_num': 1, 'alpha': 1.0, 'dynamic': False, 'candidate_num': 0}]
+Sun 15 Feb 2026 15:48:28 INFO  [Evaluation]: eval_batch_size = [4096] eval_args: [{'split': {'LS': 'valid_and_test'}, 'order': 'TO', 'group_by': 'user', 'mode': {'valid': 'full', 'test': 'full'}}]
+Sun 15 Feb 2026 15:48:28 INFO  <recbole.data.dataloader.general_dataloader.TrainDataLoader object at 0x7f0b71e57e10>
+Sun 15 Feb 2026 15:48:29 WARNING  Max value of user's history interaction records has reached 207.22371967654985% of the total.

@@ -23,6 +23,8 @@ class AmazonECommerceDataset:
 
         self.item_level = self.config.item_level # must be a column within the dataframe
 
+        self.eval_protocol = self.config.get("eval_protocol", "loo").lower()
+
         if not os.path.exists(os.path.join(self.dataset_root_path, self.dataset_filename)):
             raise Exception(f"\n Dataset not found -> {os.path.join(self.dataset_root_path, self.dataset_filename)} does not exists \n")
 
@@ -94,18 +96,58 @@ class AmazonECommerceDataset:
 
         return unrolled
     
-    def setup(self)-> None:
+    @staticmethod
+    def _save_cache(df: pd.DataFrame, path: str) -> None:
+        df_to_save = df.copy()
+        for col in ["date", "__rome_date"]:
+            if col in df_to_save.columns:
+                df_to_save[col] = pd.to_datetime(df_to_save[col], errors="coerce").dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+        df_to_save.to_csv(path, index=True)
+    
+    @staticmethod
+    def _load_cache(path: str) -> pd.DataFrame:
+        df = pd.read_csv(path, index_col=0, parse_dates=["date", "__rome_date"], infer_datetime_format=True)
+        for col in ["date", "__rome_date"]:
+            if col in df.columns:
+                df[col] = pd.to_datetime(df[col], errors="coerce")
+
+        return df
+    
+    @staticmethod
+    def _ensure_timestamp_from_rome_date(df: pd.DataFrame) -> pd.DataFrame:
+            if "__rome_date" not in df.columns:
+                return df  # nothing to do
+
+            dt = pd.to_datetime(df["__rome_date"], errors="coerce")
+
+            # If tz-aware, convert to UTC then drop tz to get epoch ns
+            if getattr(dt.dt, "tz", None) is not None:
+                dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
+
+            # Convert to seconds since epoch (float); avoid int(Timestamp) path
+            df["timestamp"] = dt.view("int64") / 1e9
+            return df
+    def setup(self) -> None:
         if not self.config.use_cache or not os.path.exists(self.unrolled_dataset_total_path):
-            df_dataset = pd.read_csv(os.path.join(self.dataset_root_path, self.dataset_filename), sep=",", low_memory=False)
-            df_features = pd.read_csv(os.path.join(self.dataset_root_path, self.dataset_features_filename), sep=",", low_memory=False)
+            df_dataset = pd.read_csv(
+                os.path.join(self.dataset_root_path, self.dataset_filename),
+                sep=",",
+                low_memory=False,
+            )
+            df_features = pd.read_csv(
+                os.path.join(self.dataset_root_path, self.dataset_features_filename),
+                sep=",",
+                low_memory=False,
+            )
 
             # User and item features
             df_features = df_features[
                 [
                     "Survey ResponseID",
                     "Q-demos-state",
-                    "Q-demos-age", 
-                    "Q-demos-race", 
+                    "Q-demos-age",
+                    "Q-demos-race",
                     "Q-demos-education",
                     "Q-demos-income",
                     "Q-demos-gender",
@@ -113,74 +155,90 @@ class AmazonECommerceDataset:
                     "Q-substance-use-cigarettes",
                     "Q-personal-diabetes",
                 ]
+            ].rename(
+                columns={
+                    "Q-demos-state": "us_origin_state",
+                    "Q-demos-age": "age",
+                    "Q-demos-race": "race",
+                    "Q-demos-education": "education",
+                    "Q-demos-income": "income",
+                    "Q-demos-gender": "gender",
+                    "Q-amazon-use-how-oft": "how_often_use_amazon",
+                    "Q-substance-use-cigarettes": "smoke_cigarettes",
+                    "Q-personal-diabetes": "has_diabet",
+                    "Survey ResponseID": "user_id",
+                }
+            )
+
+            # Drop rows with required fields missing
+            nan_columns = [
+                "Order Date",
+                "Quantity",
+                "Shipping Address State",
+                "ASIN/ISBN (Product Code)",
+                "Category",
+                "Survey ResponseID",
             ]
-            rename_dict = {
-                'Q-demos-state': 'us_origin_state',
-                'Q-demos-age': 'age',
-                'Q-demos-race': 'race',
-                'Q-demos-education': 'education',
-                'Q-demos-income': 'income',
-                'Q-demos-gender': 'gender',
-                'Q-amazon-use-how-oft': 'how_often_use_amazon',
-                'Q-substance-use-cigarettes': 'smoke_cigarettes',
-                'Q-personal-diabetes': 'has_diabet',
-                'Survey ResponseID': 'user_id'
-            }
-
-            df_features = df_features.rename(columns=rename_dict)
-
-            nan_columns = ['Order Date', 'Quantity', 'Shipping Address State', 'ASIN/ISBN (Product Code)', 'Category', 'Survey ResponseID']
             df_dataset = df_dataset.dropna(subset=nan_columns)
 
             # Assure date format
-            if not is_datetime(df_dataset['Order Date']):
-                parsed = pd.to_datetime(df_dataset['Order Date'], errors="coerce")  # set dayfirst=True if needed
-                bad = df_dataset.loc[parsed.isna() & df_dataset['Order Date'].notna(), 'Order Date']
+            if not is_datetime(df_dataset["Order Date"]):
+                parsed = pd.to_datetime(df_dataset["Order Date"], errors="coerce")
+                bad = df_dataset.loc[parsed.isna() & df_dataset["Order Date"].notna(), "Order Date"]
                 if not bad.empty:
-                    # You can inspect or fix these rows; abort instead of silently sorting wrong
-                    raise ValueError(f"{len(bad)} values in '{'Order Date'}' failed to parse, e.g.: {bad.head().tolist()}")
-                df_dataset['Order Date'] = parsed
-            
-            df_dataset = df_dataset.sort_values('Order Date', na_position="last")
-            
-            rename_dict = {
-                    'Order Date': 'date',
-                    'Purchase Price Per Unit': 'price_per_unit',
-                    'Quantity': 'quantity',
-                    'Shipping Address State': 'state',
-                    'Survey ResponseID': 'user_id',
-                    'Category': 'category',
-                    "ASIN/ISBN (Product Code)": 'item_id'
-                }
+                    raise ValueError(
+                        f"{len(bad)} values in 'Order Date' failed to parse, e.g.: {bad.head().tolist()}"
+                    )
+                df_dataset["Order Date"] = parsed
 
-            df_dataset = df_dataset.rename(columns=rename_dict)
+            df_dataset = df_dataset.sort_values("Order Date", na_position="last").rename(
+                columns={
+                    "Order Date": "date",
+                    "Purchase Price Per Unit": "price_per_unit",
+                    "Quantity": "quantity",
+                    "Shipping Address State": "state",
+                    "Survey ResponseID": "user_id",
+                    "Category": "category",
+                    "ASIN/ISBN (Product Code)": "item_id",
+                }
+            )
 
             unroll_df = []
             for _, row in df_dataset.iterrows():
-                for _ in range(int(row['quantity'])):
-                    new_row = row
+                q = int(row["quantity"])
+                for _ in range(q):
+                    new_row = row.copy()
                     new_row["quantity"] = 1
                     unroll_df.append(new_row)
-            
+
             df_unrolled_dataset_total = pd.DataFrame(unroll_df, columns=df_dataset.columns)
 
             if self.y1 and self.y2:
                 df_unrolled_dataset_total = df_unrolled_dataset_total[
-                    (df_unrolled_dataset_total["date"].year() >= self.y1) & (df_unrolled_dataset_total["date"].year() <= self.y2)
+                    (df_unrolled_dataset_total["date"].dt.year >= self.y1)
+                    & (df_unrolled_dataset_total["date"].dt.year <= self.y2)
                 ]
 
-            self.unrolled_dataset_total = pd.merge(df_unrolled_dataset_total, df_features, how="left", on="user_id")
+            self.unrolled_dataset_total = pd.merge(
+                df_unrolled_dataset_total, df_features, how="left", on="user_id"
+            )
 
             self.unrolled_dataset_total = self.pre_process_dataset_features(self.unrolled_dataset_total)
 
-            self.unrolled_dataset_total.drop(columns=['state', 'us_origin_state', 'Title'], inplace=True)
+            # Drop if they exist
+            drop_cols = [c for c in ["state", "us_origin_state", "Title"] if c in self.unrolled_dataset_total.columns]
+            if drop_cols:
+                self.unrolled_dataset_total.drop(columns=drop_cols, inplace=True)
 
-            print(self.unrolled_dataset_total.head())
-            print(list(self.unrolled_dataset_total.columns))
+            # Ensure timestamp exists before saving (optional but useful)
+            self.unrolled_dataset_total = self._ensure_timestamp_from_rome_date(self.unrolled_dataset_total)
 
-            self.unrolled_dataset_total.to_csv(self.unrolled_dataset_total_path)
+            # Save cache with deterministic datetime serialization
+            self._save_cache(self.unrolled_dataset_total, self.unrolled_dataset_total_path)
+
         else:
-            self.unrolled_dataset_total = pd.read_csv(self.unrolled_dataset_total_path, index_col=0)
+            self.unrolled_dataset_total = self._load_cache(self.unrolled_dataset_total_path)
+            self.unrolled_dataset_total = self._ensure_timestamp_from_rome_date(self.unrolled_dataset_total)
 
     def pre_process_dataset_features(self, df):
         df["age"] = df.get("age").map(self._simple_tokenize).fillna("")
@@ -310,17 +368,26 @@ class AmazonECommerceDataset:
 
         return df
 
-    def _to_recbole(self, df):
+    def _to_recbole(self, df: pd.DataFrame) -> None:
+        # Sometime gave me errors, ensure rome midnight
+        if "__rome_date" not in df.columns:
+            base_time_col = "timestamp" if "timestamp" in df.columns else "date"
+            df["__rome_date"], _ = self._rome_midnight_and_epoch(df[base_time_col])
+
+        # Check also timestamp
+        if "timestamp" not in df.columns:
+            df["timestamp"] = (pd.to_datetime(df["__rome_date"], utc=False).astype("int64") // 10**9).astype(float)
+        else:
+            df["timestamp"] = pd.to_numeric(df["timestamp"], errors="coerce").astype(float)
+
         # USER FEATURES
-        
-        user_feats = (
-            df.sort_values("__rome_date")
-        )
+        user_feats = df.sort_values("__rome_date")
+
         user_df = user_feats.rename(columns={
             "user_id": "user_id:token",
             "age": "age:float",
             "income": "income:float",
-            "amazon_freq": "amazon_freq:float", 
+            "amazon_freq": "amazon_freq:float",
             "education": "education:token",
             "gender": "gender:token",
             "race_white_or_caucasian": "race_white_or_caucasian:float",
@@ -333,167 +400,134 @@ class AmazonECommerceDataset:
             "has_diabet": "has_diabet:float",
         })
 
-        user_df.to_csv(os.path.join(self.tmp_folder, self.tmp_dataset_folder, f"experiment_dataset.user"), index=False, sep='\t') 
+        user_df.to_csv(
+            os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.user"),
+            index=False,
+            sep="\t"
+        )
 
         # ITEM FEATURES
-        
         if self.item_level == "item_id":
             item_feats = (
                 df.sort_values("__rome_date")
-                .loc[:, ["item_id", f"category"]]
+                .loc[:, ["item_id", "category"]]
             )
-            item_feats = item_feats[item_feats["item_id"].isin(self.items_ids)]
 
             item_df = item_feats.rename(columns={
-                f"item_id": "item_id:token",
-                f"category": "category:token",
+                "item_id": "item_id:token",
+                "category": "category:token",
             })
+
         elif self.item_level == "category":
             item_feats = (
                 df.sort_values("__rome_date")
                 .drop_duplicates("item_id", keep="last")
                 .loc[:, ["item_id"]]
             )
-            item_feats = item_feats[item_feats["item_id"].isin(self.items_ids)]
+            if hasattr(self, "items_ids") and self.items_ids is not None:
+                item_feats = item_feats[item_feats["item_id"].isin(self.items_ids)]
 
-            item_df = item_feats.rename(columns={
-                f"item_id": "item_id:token",
-            })
+            item_df = item_feats.rename(columns={"item_id": "item_id:token"})
+        else:
+            raise ValueError(f"Unsupported item_level={self.item_level}. Expected 'item_id' or 'category'.")
 
-        item_df.to_csv(os.path.join(self.tmp_folder, self.tmp_dataset_folder, f"experiment_dataset.item"), index=False, sep='\t')
+        item_df.to_csv(
+            os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.item"),
+            index=False,
+            sep="\t"
+        )
 
-        # Init the dataset with initializatio data, defined by initialization_months flag from the config 
-        working_df = self.dataset_unrolled_cold_start.copy()
-        working_df["user_id"] = working_df["user_id"].astype('category')
-        working_df["item_id"] = working_df["item_id"].astype('category')
+        # Build interactions (aggregate implicit feedback into interaction_count)
 
-        train_len = self.initialization_months
+        if self.item_level == "category":
+            if "category" not in df.columns:
+                raise ValueError("item_level='category' requires a 'category' column in df.")
+            df["__item_token"] = df["category"].astype("string")
+        else:
+            if "item_id" not in df.columns:
+                raise ValueError("item_level='item_id' requires an 'item_id' column in df.")
+            df["__item_token"] = df["item_id"].astype("string")
 
-        working_df["date"] = pd.to_datetime(working_df["date"], utc=True)
-        working_df["date"] = working_df["date"].dt.tz_convert("Europe/Rome").dt.normalize()
+        # ---- FIXED GROUPBY (single agg; no rename/reset_index issues) ----
+        inter_src = df.loc[:, ["user_id", "__item_token", "timestamp", "date"]].copy()
 
-        working_df["timestamp"] = (working_df["date"].astype("int64") // 10**9).astype(float)
-        working_df["month"] = working_df["date"].dt.to_period("M")
-
-        months = np.sort(working_df["month"].unique())
-        
-        train_start_idx = 0
-        train_end_idx = train_len - 3
-        val_idx  = train_end_idx + 1
-        test_idx = train_end_idx + 2
-
-        train_start = months[train_start_idx].to_timestamp(how="start").tz_localize("Europe/Rome")
-        train_end = months[train_end_idx].to_timestamp(how="end").tz_localize("Europe/Rome")
-        val_start = months[val_idx].to_timestamp(how="start").tz_localize("Europe/Rome")
-        val_end = months[val_idx].to_timestamp(how="end").tz_localize("Europe/Rome")
-        test_start = months[test_idx].to_timestamp(how="start").tz_localize("Europe/Rome")
-        test_end = months[test_idx].to_timestamp(how="end").tz_localize("Europe/Rome")
-
-        grp = working_df.groupby(["user_id", "item_id", "timestamp"], as_index=False, observed=True)
-        grouped_counts = grp.size().rename(columns={"size": "interaction_count"})
-        grouped_dates = grp["date"].first().reset_index()
-        grouped_dates = grouped_dates.rename(columns={"date": "date"})
-        grouped = grouped_counts.merge(
-            grouped_dates,
-            on=["user_id", "item_id", "timestamp"],
-            how="inner",
+        grouped = (
+            inter_src
+            .groupby(["user_id", "__item_token", "timestamp"], observed=True, as_index=False)
+            .agg(
+                interaction_count=("date", "size"),
+                date=("date", "first"),
+            )
         )
         grouped["label"] = 1.0
-
-        cols = [
-            "user_id:token", "item_id:token", "timestamp:float",
-            "label:float", "interaction_count:float", "date"
-        ]
+        # ---------------------------------------------------------------
 
         grouped = grouped.rename(columns={
             "user_id": "user_id:token",
-            "item_id": "item_id:token",
+            "__item_token": "item_id:token",
             "timestamp": "timestamp:float",
-            "label": "label:float",
             "interaction_count": "interaction_count:float",
+            "label": "label:float",
         })
 
-        # Masks
-        train_mask = grouped["date"].between(train_start, train_end, inclusive="both")
-        val_mask = grouped["date"].between(val_start, val_end, inclusive="both")
-        test_mask = grouped["date"].between(test_start, test_end, inclusive="both")
+        cols = ["user_id:token", "item_id:token", "timestamp:float", "label:float", "interaction_count:float", "date"]
+        grouped = grouped.loc[:, cols].sort_values(["user_id:token", "timestamp:float", "item_id:token"])
 
-        # Headers
-        cols = [
-            "user_id:token", "item_id:token", "timestamp:float",
-            "label:float", "interaction_count:float", "date"
-        ]
-        grouped = grouped.rename(columns={
-            "user_id": "user_id:token",
-            "item_id": "item_id:token",
-            "timestamp": "timestamp:float",
-            "label": "label:float",
-            "interaction_count": "interaction_count:float",
-        })
+        if self.eval_protocol == "loo":
+            train_parts, val_parts, test_parts = [], [], []
 
-        # Split frames
-        self.working_train_df = grouped.loc[train_mask, cols].sort_values(["user_id:token", "timestamp:float"])
-        self.working_val_df = grouped.loc[val_mask, cols].sort_values(["user_id:token", "timestamp:float"])
-        self.working_test_df = grouped.loc[test_mask, cols].sort_values(["user_id:token", "timestamp:float"])
+            for u, u_df in grouped.groupby("user_id:token", sort=False):
+                if len(u_df) < 3:
+                    continue
+                train_parts.append(u_df.iloc[:-2])
+                val_parts.append(u_df.iloc[-2:-1])
+                test_parts.append(u_df.iloc[-1:])
 
-        self.working_train_df, self.working_val_df, self.working_test_df = self._handle_cold_start_users(
-            self.working_train_df, 
-            self.working_val_df, 
-            self.working_test_df
-        )
+            if not train_parts:
+                raise ValueError("LOO split produced empty training set. Check filtering and minimum user history.")
 
-        print(f"\n Train dates: {self.working_train_df.date.min()} - {self.working_train_df.date.max()} \n")
-        print(f"\n Val dates: {self.working_val_df.date.min()} - {self.working_val_df.date.max()} \n")
-        print(f"\n Test dates: {self.working_test_df.date.min()} - {self.working_test_df.date.max()} \n")
+            self.working_train_df = pd.concat(train_parts, ignore_index=True)
+            self.working_val_df = pd.concat(val_parts, ignore_index=True)
+            self.working_test_df = pd.concat(test_parts, ignore_index=True)
 
-        expanded_train = self._unroll_by_interaction_count(
-            df=self.working_train_df.drop(columns=["date"])
-        )
-        expanded_val = self._unroll_by_interaction_count(
-            df=self.working_val_df.drop(columns=["date"])
-        )
-        expanded_test = self._unroll_by_interaction_count(
-            df=self.working_test_df.drop(columns=["date"])
-        )
+            # Remove date column, not needed anymore
+            self.working_train_df = self.working_train_df.drop(columns=["date"])
+            self.working_val_df = self.working_val_df.drop(columns=["date"])
+            self.working_test_df = self.working_test_df.drop(columns=["date"])
 
-        all_items_from_file = set(item_df["item_id:token"].astype(str))
-        all_items_in_interactions = set(
-            pd.concat([
-                expanded_train["item_id:token"], 
-                expanded_val["item_id:token"], 
-                expanded_test["item_id:token"]
-            ]).astype(str).unique()
-        )
-    
-        cold_start_items = all_items_from_file - all_items_in_interactions
-        if cold_start_items:
-            print(f"⚠️  Found {len(cold_start_items)} cold-start items without interactions")
+            self.working_train_df.to_csv(
+                os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.train.inter"),
+                index=False,
+                sep="\t",
+            )
+            self.working_val_df.to_csv(
+                os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.val.inter"),
+                index=False,
+                sep="\t",
+            )
+            self.working_test_df.to_csv(
+                os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.test.inter"),
+                index=False,
+                sep="\t",
+            )
 
-            dummy_user = expanded_train["user_id:token"].iloc[0]
-            dummy_timestamp = expanded_train["timestamp:float"].min()
+            # PRINT STATISTICS OF THE SAVED DATASET
+            self.init_expanded_full = pd.concat([self.working_train_df, self.working_val_df, self.working_test_df])
 
-            dummy_rows = []
-            for item_id in cold_start_items:
-                dummy_rows.append({
-                    "user_id:token": dummy_user,
-                    "item_id:token": item_id,
-                    "timestamp:float": dummy_timestamp,
-                    "label:float": 0.0,  # Negative label (no actual interaction)
-                    "interaction_count:float": 1.0
-                })
-            
-            dummy_df = pd.DataFrame(dummy_rows)
+            n_users = self.init_expanded_full["user_id:token"].nunique()
+            n_items = self.init_expanded_full["item_id:token"].nunique()
+            n_interactions = self.init_expanded_full.shape[0]
 
-            expanded_train = pd.concat([dummy_df, expanded_train], ignore_index=True)
-            expanded_train = expanded_train.sort_values(["user_id:token", "timestamp:float"])
+            first_date = pd.to_datetime(self.init_expanded_full["timestamp:float"], unit="s").min()
+            last_date = pd.to_datetime(self.init_expanded_full["timestamp:float"], unit="s").max()
 
-        expanded_train.to_csv(os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.train.inter"),
-                            index=False, sep="\t")
-        expanded_val.to_csv(os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.val.inter"),
-                            index=False, sep="\t")
-        expanded_test.to_csv(os.path.join(self.tmp_folder, self.tmp_dataset_folder, "experiment_dataset.test.inter"),
-                            index=False, sep="\t")
-
+            print(f"\n --- RECBOLE LOADED DATASET METADATA --- \n")
+            print(f"\n Number of users: {n_users}")
+            print(f"\n Number of items: {n_items}")
+            print(f"\n Number of interactions: {n_interactions}")
+            print(f"\n First date: {first_date}")
+            print(f"\n Last date: {last_date}")
+        
 
 
 
